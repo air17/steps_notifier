@@ -38,16 +38,13 @@
         <receiver
             android:name=".SkipReceiver"
             android:exported="false" />
-        <!--
-            Reschedules WorkManager tasks (step-goal worker + correction worker) after
-            the device reboots, in case WorkManager lost its state.
-            Requires RECEIVE_BOOT_COMPLETED permission above.
-        -->
+        <!-- Reconcile the saved schedule on system boot and in-place app updates. -->
         <receiver
             android:name=".BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
         <activity

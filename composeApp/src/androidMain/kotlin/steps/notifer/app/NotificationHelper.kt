@@ -2,7 +2,7 @@ package steps.notifer.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
-import android.util.Log
+import kotlinx.coroutines.CancellationException
 import androidx.core.content.ContextCompat
 import java.time.LocalDate
 import android.app.NotificationChannel
@@ -25,16 +25,38 @@ object NotificationHelper {
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(channel)
     }
-    fun show(context: Context, title: String, body: String, showSkip: Boolean = true,
-             session: String? = null, day: LocalDate? = null) {
+    suspend fun show(context: Context, title: String, body: String, showSkip: Boolean = true,
+                     session: String? = null, day: LocalDate? = null) {
+        recordNotificationAttempt(context::logReminderEvent) {
+            post(context, title, body, showSkip, session, day)
+        }
+    }
+
+    internal suspend fun recordNotificationAttempt(log: suspend (String, String) -> Unit, post: () -> String?) {
+        val blocked = try {
+            post()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SecurityException) {
+            log("notification_blocked", "security")
+            return
+        } catch (e: Exception) {
+            log("notification_failed", e.javaClass.simpleName)
+            throw e // Preserve the worker's existing retry behavior.
+        }
+        if (blocked == null) log("notification_posted", "") // notify() returned; not proof of display.
+        else log("notification_blocked", blocked)
+    }
+
+    /** Null means notify() returned normally. Otherwise return the observed blocker. */
+    private fun post(context: Context, title: String, body: String, showSkip: Boolean,
+                     session: String?, day: LocalDate?): String? {
         createChannel(context)
         val nm = context.getSystemService(NotificationManager::class.java)
-        if ((Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
-                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) ||
-            !nm.areNotificationsEnabled() || nm.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) {
-            Log.w("StepNotification", "Notification permission, app notifications or channel disabled")
-            return
-        }
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return "POST_NOTIFICATIONS"
+        if (!nm.areNotificationsEnabled()) return "app_disabled"
+        if (nm.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return "channel_disabled"
         // Tapping the notification opens MainActivity.
         // FLAG_IMMUTABLE is required on API 23+; FLAG_UPDATE_CURRENT reuses an existing PendingIntent.
         val openIntent = Intent(context, MainActivity::class.java).apply {
@@ -66,11 +88,8 @@ object NotificationHelper {
             )
             builder.addAction(0, "Skip", skipPending)
         }
-        try {
-            nm.notify(NOTIFICATION_ID, builder.build())
-        } catch (e: SecurityException) {
-            Log.w("StepNotification", "Permission changed before notification could be posted", e)
-        }
+        nm.notify(NOTIFICATION_ID, builder.build())
+        return null
     }
     fun cancel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)

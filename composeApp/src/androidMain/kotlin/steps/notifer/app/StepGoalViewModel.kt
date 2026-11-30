@@ -87,7 +87,7 @@ class StepGoalViewModel(application: Application) : AndroidViewModel(application
         _debugLoading.value = true
         reportJob = viewModelScope.launch {
             try {
-                _debugData.value = HealthConnectHelper.getDebugReport(context)
+                _debugData.value = context.reminderDebugReport()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {

@@ -1,6 +1,9 @@
 package steps.notifer.app
 
 import android.content.Context
+import androidx.concurrent.futures.await
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -10,6 +13,7 @@ import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,14 +27,22 @@ object WorkScheduler {
     internal const val KEY_DEFICIT = "last_read_below_goal"
     private const val CORRECTION_CHECK_NAME = "correction_check"
     private const val CORRECTION_FOLLOWUP_NAME = "correction_followup"
+    const val WATCHER_NAME = "reminder_schedule_watch"
+    internal enum class Trigger { LAUNCH, BOOT, PACKAGE_REPLACED, WATCHER }
+    private val pendingDay = longPreferencesKey("outstanding_check_day")
+    private val retryParent = stringPreferencesKey("outstanding_retry_parent")
+    private val retryDue = longPreferencesKey("outstanding_retry_due_ms")
+    private val retryDeficit = booleanPreferencesKey("outstanding_retry_deficit")
     private val generation = stringPreferencesKey(KEY_SESSION)
     private val nextMain = longPreferencesKey("next_main_epoch_day")
+    private val metDay = longPreferencesKey("goal_met_epoch_day")
     private val skipped = longPreferencesKey("skipped_epoch_day")
 
     // Single-process app. Serialize short scheduling/notification transitions, never HC reads.
     internal val lock = Mutex()
 
-    suspend fun saveAndSchedule(context: Context, goal: GoalData) = lock.withLock {
+    suspend fun saveAndSchedule(context: Context, goal: GoalData): Unit = lock.withLock {
+        ensureWatcher(context) // Install an independent repair path before changing the intent.
         val now = ZonedDateTime.now()
         val date = StepSchedule.nextDay(now, goal.time)
         val session = UUID.randomUUID().toString()
@@ -43,21 +55,44 @@ object WorkScheduler {
             it[generation] = session
             it[nextMain] = date.toEpochDay()
             it.remove(skipped)
+            it.remove(metDay)
+            it.clearPending()
         }
         val wm = WorkManager.getInstance(context)
         wm.cancelAllWorkByTag(RETRY_WORKER_TAG).await()
         wm.cancelAllWorkByTag(MAIN_WORKER_TAG).await()
         NotificationHelper.cancel(context)
-        enqueueMain(context, session, date, goal.time)
+        ensureMain(context, session, date, goal.time)
     }
 
-    suspend fun repair(context: Context) {
-        enqueueCorrectionCheckWorker(context).await()
-        lock.withLock { repairMainLocked(context) }
+    private suspend fun ensureWatcher(context: Context) {
+        val request = PeriodicWorkRequestBuilder<ReminderWatcher>(1, TimeUnit.HOURS)
+            .setInitialDelay(1, TimeUnit.HOURS).build()
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(WATCHER_NAME,
+            ExistingPeriodicWorkPolicy.KEEP, request).await()
+    }
+
+    internal suspend fun repair(context: Context, trigger: Trigger = Trigger.LAUNCH) {
+        context.logReminderEvent("repair_trigger", trigger.name)
+        try {
+            if (trigger != Trigger.WATCHER) ensureWatcher(context)
+            lock.withLock {
+                repairMainLocked(context)
+                repairCorrection(context)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            context.logReminderEvent("repair_failed", trigger.name)
+            throw e
+        }
     }
 
     internal suspend fun repairMainLocked(context: Context) {
-        val goal = context.goalFlow().first() ?: return
+        val goal = context.goalFlow().first() ?: run {
+            context.logReminderEvent("repair_main", "no_goal")
+            return
+        }
         val prefs = context.dataStore.data.first()
         val now = ZonedDateTime.now()
         val session = prefs[generation] ?: UUID.randomUUID().toString()
@@ -70,52 +105,160 @@ object WorkScheduler {
                 java.time.Instant.ofEpochMilli(it).atZone(now.zone).toLocalDate()
             } ?: now.toLocalDate()
         }
-        val date = StepSchedule.repairDay(planned, now.toLocalDate())
+        val today = now.toLocalDate()
+        val closedDay = if (prefs[metDay] == today.toEpochDay()) prefs[metDay] else prefs[skipped]
+        val date = StepSchedule.repairDay(planned, today, closedDay)
         if (prefs[generation] != session || prefs[nextMain] != date.toEpochDay()) {
             context.dataStore.edit { it[generation] = session; it[nextMain] = date.toEpochDay() }
         }
-        enqueueMain(context, session, date, goal.time)
+        val mainDecision = ensureMain(context, session, date, goal.time)
+        context.logReminderEvent("repair_main", mainDecision.name)
+        if (mainDecision == CheckRepair.COMPLETED && date == now.toLocalDate()) {
+            val tomorrow = date.plusDays(1)
+            context.dataStore.edit { it[nextMain] = tomorrow.toEpochDay() }
+            ensureMain(context, session, tomorrow, goal.time)
+        }
+
+        // Tomorrow is armed before today's HC read. The outstanding handoff, not the
+        // existence of tomorrow's request, tells us whether today still needs attention.
+        val pending = prefs[pendingDay] ?: return
+        val pendingDate = LocalDate.ofEpochDay(pending)
+        val parent = prefs[retryParent]
+        // Only a retry whose last read actually established a deficit can still have a
+        // meaningful expiry notification the next morning. Never recreate an old HC read.
+        val relevant = pendingDate == today || (parent != null && prefs[retryDeficit] == true &&
+            StepSchedule.reportExpired(pendingDate, now, goal.time))
+        if (!relevant || pending == prefs[skipped] || pending == prefs[metDay]) {
+            context.dataStore.edit { it.clearPending() }
+            context.logReminderEvent("repair_pending", "expired_or_skipped")
+            return
+        }
+        val decision = if (parent != null) {
+            ensureRetry(context, session, pendingDate, parent,
+                prefs[retryDeficit] ?: false, prefs[retryDue] ?: now.toInstant().toEpochMilli())
+        } else {
+            ensureMain(context, session, now.toLocalDate(), goal.time)
+        }
+        if (decision == CheckRepair.COMPLETED) {
+            // A successful current-day leaf with no successor represents goal met. A
+            // deficit/unknown outcome would have replaced the pointer before success.
+            if (pendingDate == today) markMetLocked(context, session, today)
+            else context.dataStore.edit { it.clearPending() }
+        }
+        context.logReminderEvent("repair_pending", decision.name)
     }
 
-    private suspend fun enqueueMain(context: Context, session: String, date: LocalDate, time: LocalTime) {
-        val request = OneTimeWorkRequestBuilder<MainStepWorker>()
-            .setInputData(workDataOf(KEY_SESSION to session, KEY_DAY to date.toEpochDay()))
-            .setInitialDelay(StepSchedule.delay(ZonedDateTime.now(), date, time).toMillis(), TimeUnit.MILLISECONDS)
-            .addTag(MAIN_WORKER_TAG).build()
-        WorkManager.getInstance(context).enqueueUniqueWork("$MAIN_WORKER_TAG:$session:$date",
-            ExistingWorkPolicy.KEEP, request).await()
+    private suspend fun ensureMain(context: Context, session: String, date: LocalDate, time: LocalTime): CheckRepair {
+        val due = date.atTime(time).atZone(ZonedDateTime.now().zone).toInstant().toEpochMilli()
+        return ensureCheck(context, "$MAIN_WORKER_TAG:$session:$date", due,
+            OneTimeWorkRequestBuilder<MainStepWorker>().addTag(MAIN_WORKER_TAG)
+                .setInputData(workDataOf(KEY_SESSION to session, KEY_DAY to date.toEpochDay())))
+    }
+
+    private suspend fun ensureCheck(context: Context, name: String, due: Long,
+                                    builder: OneTimeWorkRequest.Builder): CheckRepair {
+        val wm = WorkManager.getInstance(context)
+        val infos = wm.getWorkInfosForUniqueWorkFlow(name).first()
+        val active = infos.firstOrNull { !it.state.isFinished }
+        val now = System.currentTimeMillis()
+        builder.setInitialDelay((due - now).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            .keepResultsForAtLeast(2, TimeUnit.DAYS)
+        val state = active?.state ?: infos.firstOrNull { it.state == WorkInfo.State.SUCCEEDED }?.state
+        val decision = CheckRepair.decide(state, now, due, active?.nextScheduleTimeMillis ?: 0L,
+            active?.runAttemptCount ?: 0, active?.generation ?: 0)
+        when (decision) {
+            CheckRepair.NUDGE -> // Same id, no cancellation of a worker racing into RUNNING.
+                wm.updateWork(builder.setId(checkNotNull(active).id).build()).await()
+            CheckRepair.ENQUEUE_DUE, CheckRepair.ENQUEUE_FUTURE ->
+                wm.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, builder.build()).await()
+            else -> Unit
+        }
+        return decision
     }
 
     internal suspend fun armTomorrowLocked(context: Context, session: String, day: LocalDate, goal: GoalData) {
         val tomorrow = day.plusDays(1)
-        context.dataStore.edit { it[nextMain] = tomorrow.toEpochDay() }
-        enqueueMain(context, session, tomorrow, goal.time)
+        context.dataStore.edit {
+            it[nextMain] = tomorrow.toEpochDay()
+            if (it[pendingDay] != day.toEpochDay()) {
+                it.clearPending()
+                it[pendingDay] = day.toEpochDay()
+            }
+        }
+        ensureMain(context, session, tomorrow, goal.time)
     }
 
     internal suspend fun currentGoalLocked(context: Context, session: String, day: LocalDate): GoalData? {
         val prefs = context.dataStore.data.first()
-        if (!StepSchedule.accepts(session, prefs[generation], day, prefs[skipped])) return null
+        if (prefs[metDay] == day.toEpochDay() ||
+            !StepSchedule.accepts(session, prefs[generation], day, prefs[skipped])) return null
         return context.goalFlow().first()
+    }
+
+    /** Call from the worker's locked, revalidated goal-met branch before returning success. */
+    internal suspend fun markMetLocked(context: Context, session: String, day: LocalDate) {
+        context.dataStore.edit {
+            if (it[generation] == session) {
+                it[metDay] = day.toEpochDay()
+                if (it[pendingDay] == day.toEpochDay()) it.clearPending()
+            }
+        }
     }
 
     internal suspend fun enqueueRetry(context: Context, session: String, day: LocalDate, parent: UUID,
                                       deficit: Boolean, now: ZonedDateTime) {
-        val request = OneTimeWorkRequestBuilder<RetryStepWorker>()
-            .setInputData(workDataOf(KEY_SESSION to session, KEY_DAY to day.toEpochDay(), KEY_DEFICIT to deficit))
-            .setInitialDelay(StepSchedule.retryDelay(now).toMillis(), TimeUnit.MILLISECONDS)
-            .addTag(RETRY_WORKER_TAG).build()
-        // Distinct from the executing retry, but idempotent if its parent is restarted.
-        WorkManager.getInstance(context).enqueueUniqueWork("$RETRY_WORKER_TAG:$parent",
-            ExistingWorkPolicy.KEEP, request).await()
+        val key = parent.toString()
+        val prefs = context.dataStore.edit {
+            val existingDue = if (it[retryParent] == key) it[retryDue] else null
+            it[pendingDay] = day.toEpochDay()
+            it[retryParent] = key
+            it[retryDue] = StepSchedule.retryDue(now, existingDue)
+            it[retryDeficit] = deficit
+        }
+        ensureRetry(context, session, day, key, deficit, checkNotNull(prefs[retryDue]))
+    }
+
+    private suspend fun ensureRetry(context: Context, session: String, day: LocalDate, parent: String,
+                                    deficit: Boolean, due: Long): CheckRepair =
+        ensureCheck(context, "$RETRY_WORKER_TAG:$parent", due,
+            OneTimeWorkRequestBuilder<RetryStepWorker>().addTag(RETRY_WORKER_TAG)
+                .setInputData(workDataOf(KEY_SESSION to session, KEY_DAY to day.toEpochDay(), KEY_DEFICIT to deficit)))
+
+    private fun MutablePreferences.clearPending() {
+        remove(pendingDay); remove(retryParent); remove(retryDue); remove(retryDeficit)
     }
 
     internal suspend fun skip(context: Context, session: String?, day: Long) = lock.withLock {
         if (session == null || context.dataStore.data.first()[generation] != session ||
             day != LocalDate.now().toEpochDay()) return@withLock
-        context.dataStore.edit { it[skipped] = day }
+        context.dataStore.edit { it[skipped] = day; it.clearPending() }
         WorkManager.getInstance(context).cancelAllWorkByTag(RETRY_WORKER_TAG).await()
         NotificationHelper.cancel(context)
         // Tomorrow is already armed before any actionable notification is posted.
+    }
+
+    private suspend fun repairCorrection(context: Context) {
+        val now = ZonedDateTime.now()
+        val wm = WorkManager.getInstance(context)
+        val today = now.stepDay()
+        val active = wm.getWorkInfosByTagFlow(CORRECTION_WORKER_TAG).first().filterNot { it.state.isFinished }
+        // An overdue phase already catches up on the execution day; never race its read,
+        // including when it is backing off. Tomorrow's phase 1 alone is not today's handoff.
+        if (active.any { it.state == WorkInfo.State.RUNNING || it.nextScheduleTimeMillis < today.end.toEpochMilli() }) {
+            context.logReminderEvent("repair_correction", "kept")
+            return
+        }
+        val prefs = context.dataStore.data.first()
+        val followupDone = wm.getWorkInfosForUniqueWorkFlow("$CORRECTION_FOLLOWUP_NAME:${today.date}")
+            .first().any { it.state == WorkInfo.State.SUCCEEDED }
+        if (now.toLocalTime() >= LocalTime.of(2, 0) && !followupDone &&
+            (prefs.correction(today) == null || prefs.previousDayToRead(today) != null)) {
+            enqueueCorrectionFollowup(context, today.date).await()
+            context.logReminderEvent("repair_correction", "restored_followup")
+        } else {
+            enqueueCorrectionCheckWorker(context).await()
+            context.logReminderEvent("repair_correction", "ensured_next_check")
+        }
     }
 
     /** Non-suspend API for CorrectionWorker. Callers can await the returned commit. */
@@ -142,6 +285,21 @@ object WorkScheduler {
 
     suspend fun isCorrectionWorkerScheduled(context: Context): Boolean = WorkManager.getInstance(context)
         .getWorkInfosByTagFlow(CORRECTION_WORKER_TAG).first().any { !it.state.isFinished }
+}
+
+internal enum class CheckRepair {
+    KEEP, KEEP_DUE, COMPLETED, NUDGE, ENQUEUE_DUE, ENQUEUE_FUTURE;
+
+    companion object {
+        fun decide(state: WorkInfo.State?, now: Long, due: Long, eligible: Long,
+                   attempts: Int, generation: Int): CheckRepair = when {
+            state == WorkInfo.State.SUCCEEDED -> COMPLETED
+            state == null || state.isFinished -> if (due <= now) ENQUEUE_DUE else ENQUEUE_FUTURE
+            state == WorkInfo.State.ENQUEUED && StepSchedule.staleDelay(now, due, eligible, attempts, generation) -> NUDGE
+            due <= now -> KEEP_DUE
+            else -> KEEP
+        }
+    }
 }
 
 internal val GoalData.time: LocalTime get() = LocalTime.of(hour, minute)

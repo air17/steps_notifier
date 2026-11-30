@@ -12,7 +12,22 @@ internal object StepSchedule {
         return if (today.atTime(time).atZone(now.zone).isAfter(now)) today else today.plusDays(1)
     }
 
-    fun repairDay(planned: LocalDate, today: LocalDate) = maxOf(planned, today)
+    // A goal can only arm today or tomorrow. Do not strand it weeks ahead after a clock reset.
+    fun repairDay(planned: LocalDate, today: LocalDate, skipped: Long? = null): LocalDate = when {
+        skipped == today.toEpochDay() || planned == today.plusDays(1) -> today.plusDays(1)
+        else -> today
+    }
+
+    fun retryDue(now: ZonedDateTime, existing: Long?): Long =
+        existing ?: now.plus(retryDelay(now)).toInstant().toEpochMilli()
+
+    // Give OS batching a grace period. WorkInfo.generation increments on updateWork, so
+    // even a missing JobScheduler dispatch gets at most one nudge, not one per launch.
+    fun staleDelay(now: Long, due: Long, eligible: Long, attempts: Int, generation: Int = 0): Boolean {
+        if (attempts != 0 || generation != 0 || due > now) return false
+        val cutoff = now - Duration.ofHours(1).toMillis()
+        return eligible > now + Duration.ofMinutes(1).toMillis() || (due <= cutoff && eligible <= cutoff)
+    }
 
     fun delay(now: ZonedDateTime, day: LocalDate, time: LocalTime): Duration =
         maxOf(Duration.ZERO, Duration.between(now, day.atTime(time).atZone(now.zone)))

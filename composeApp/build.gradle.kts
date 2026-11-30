@@ -19,6 +19,8 @@ kotlin {
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.work.runtime)
+            implementation("androidx.concurrent:concurrent-futures-ktx:1.1.0")
+            implementation("com.google.guava:guava:31.1-android") // WorkManager.updateWork returns ListenableFuture
             implementation(libs.androidx.health.connect)
             implementation(libs.androidx.datastore.preferences)
         }
@@ -46,8 +48,8 @@ android {
         applicationId = "steps.notifer.app"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "1.2.1"
     }
     packaging {
         resources {

@@ -32,6 +32,36 @@ class StepScheduleTest {
         assertEquals(day.plusDays(5), StepSchedule.repairDay(day.plusDays(5), late.toLocalDate()))
     }
 
+    @Test fun repairHonorsSkipAndTomorrowButNotAnImpossibleFuturePlan() {
+        assertEquals(day.plusDays(1), StepSchedule.repairDay(day.minusDays(2), day, day.toEpochDay()))
+        assertEquals(day, StepSchedule.repairDay(day.plusDays(3), day))
+    }
+
+    @Test fun repairAcceleratesOnlyStaleFutureDispatchForAlreadyDueWork() {
+        val at = now("2025-03-08T19:00Z").toInstant().toEpochMilli()
+        assertTrue(StepSchedule.staleDelay(at, at - 1, at + 3_600_000, 0))
+        assertFalse(StepSchedule.staleDelay(at, at - 1, at - 1, 0)) // deferred by OS
+        assertFalse(StepSchedule.staleDelay(at, at - 1, at + 3_600_000, 1)) // backing off
+        assertFalse(StepSchedule.staleDelay(at, at + 1, at + 3_600_000, 0))
+    }
+
+    @Test fun nudgeLongOverdueEligibleJobOnceButNeverRestartABackedOffJob() {
+        val at = now("2025-03-08T19:00Z").toInstant().toEpochMilli()
+        val overdue = at - Duration.ofHours(2).toMillis()
+        assertTrue(StepSchedule.staleDelay(at, overdue, overdue, attempts = 0, generation = 0))
+        assertFalse(StepSchedule.staleDelay(at, overdue, overdue, attempts = 0, generation = 1))
+        assertFalse(StepSchedule.staleDelay(at, overdue, overdue, attempts = 1, generation = 0))
+        assertFalse(StepSchedule.staleDelay(at, overdue, at - 1, attempts = 0, generation = 0))
+    }
+
+    @Test fun repeatedRepairDoesNotSlideRetryHandoff() {
+        val at = now("2025-03-08T19:00Z")
+        val due = StepSchedule.retryDue(at, null)
+        assertEquals(at.plusMinutes(30).toInstant().toEpochMilli(), due)
+        assertEquals(due, StepSchedule.retryDue(at.plusMinutes(20), due))
+        assertEquals(due, StepSchedule.retryDue(at.plusHours(2), due))
+    }
+
     @Test fun retryIsDueAtMidnightIfThirtyMinutesWouldCrossIt() {
         assertEquals(Duration.ofMinutes(5), StepSchedule.retryDelay(now("2025-03-08T23:55Z")))
         assertEquals(Duration.ofMinutes(30), StepSchedule.retryDelay(now("2025-03-08T18:00Z")))
