@@ -62,6 +62,49 @@ class DayJournalTest {
         assertEquals(35L, prefs.history().single().steps)
     }
 
+    @Test fun delayedCloseUsesLastGoalOfCompletedDayNotTodaysGoal() {
+        prefs.saveThreshold(day.date.minusDays(2), 80)
+        prefs.saveThreshold(day.date, 95)
+        prefs.saveThreshold(day.date, 100)
+        prefs.saveThreshold(next.date, 200)
+        prefs.install(day, -20, manual = true)
+        prefs.finishDay(day, 120)
+        val row = prefs.history().single()
+        assertEquals(100, row.goal)
+        assertEquals(true, row.goalMet)
+        prefs.saveThreshold(next.date, 50)
+        assertEquals(row, prefs.history().single())
+    }
+
+    @Test fun mondaySaveAfterRollbackSupersedesTuesdayWithoutRewritingClosedDays() {
+        val monday = next
+        val tuesday = day.copy(date = monday.date.plusDays(1))
+        prefs.saveThreshold(monday.date, 9500)
+        prefs.finishDay(monday, 9000)
+        prefs.saveThreshold(tuesday.date, 10000)
+        prefs.saveThreshold(monday.date, 8000)
+        prefs.finishDay(tuesday, 9000)
+        assertEquals(listOf(DaySteps(tuesday.date, 9000, 8000), DaySteps(monday.date, 9000, 9500)),
+            prefs.history())
+    }
+
+    @Test fun unchangedGoalCarriesAcrossDaysAndUsesCorrectedTotal() {
+        prefs.saveThreshold(day.date.minusDays(2), 100)
+        prefs.install(day, -1, manual = true)
+        prefs.finishDay(day, 100)
+        prefs.finishDay(next, 101)
+        assertEquals(listOf(true, false), prefs.history().map { it.goalMet })
+    }
+
+    @Test fun legacyTotalDoesNotAcquireAHistoricalGoal() {
+        prefs[androidx.datastore.preferences.core.longPreferencesKey("journal.total.${day.date.toEpochDay()}")] = 110
+        prefs.saveThreshold(next.date, 100)
+        prefs.finishDay(day, 999)
+        val row = prefs.history().single()
+        assertNull(row.goal)
+        assertNull(row.goalMet)
+    }
+
     @Test fun noLiveRunningTotalIsSampledAtLunch() {
         assertTrue(canSampleBaseline(LocalTime.of(3, 30)))
         assertFalse(canSampleBaseline(LocalTime.NOON))

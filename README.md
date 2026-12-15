@@ -52,7 +52,7 @@ StepsNotifier represents a modern, clean-architecture approach to Android develo
 
 * **Language:** Kotlin (JVM 11, KMP Android-only target)
 * **UI toolkit:** Jetpack Compose + Material 3 (Compose Multiplatform)
-* **Background Processing:** AndroidX WorkManager (`CoroutineWorker`)
+* **Background Processing:** Android AlarmManager for the daily check, AndroidX WorkManager for fallback, retries and schedule repair.
 * **Health Data API:** AndroidX Health Connect (`HealthConnectClient`)
 * **Local Persistence:** AndroidX DataStore Preferences
 * **State Management:** `StateFlow` + `AndroidViewModel`
@@ -63,7 +63,7 @@ StepsNotifier represents a modern, clean-architecture approach to Android develo
 ## ⚙️ How It Works
 
 ### The Retry Loop
-1. **Main Check (`MainStepWorker`):** Fires at your configured target time and checks your steps natively against the goal.
+1. **Daily check:** When exact alarms are allowed, Android wakes the app to check steps at the selected local time. WorkManager backs up the check and can run it later if access is denied. Neither path opens the app screen.
 2. **The Nudge (`RetryStepWorker`):** If the goal isn't met by that time, it schedules a persistent retry 30 minutes out. 
 3. **Completion:** The loop stops gracefully when the cumulative condition is met, the user taps "Skip" on the notification, or a new day cycle begins (midnight). 
 
@@ -113,6 +113,7 @@ The app strictly requests only the minimal permissions it absolutely needs to ke
 | `health.READ_STEPS` | Read your daily step progress via Health Connect. |
 | `health.READ_HEALTH_DATA_IN_BACKGROUND` | Allows WorkManager to audit your steps seamlessly in the background. |
 | `POST_NOTIFICATIONS` | Required to actually deliver periodic motivational pings. |
+| `SCHEDULE_EXACT_ALARM` | Optional special access on Android 12+. Enable **Alarms & reminders** when prompted, or open **Settings → Reminder timing** later. The saved schedule is restored automatically after access is granted. After a force-stop, open the app once to resume reminders. |
 | `RECEIVE_BOOT_COMPLETED` | Reschedules your step workers silently if you reboot the device. |
 
 ---

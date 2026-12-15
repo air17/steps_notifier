@@ -18,6 +18,7 @@ import java.time.format.FormatStyle
 internal fun HistoryPage(onBack: () -> Unit) {
     val context = LocalContext.current
     val history by remember(context) { context.historyFlow() }.collectAsStateWithLifecycle(initialValue = null)
+    val currentGoal by remember(context) { context.goalFlow() }.collectAsStateWithLifecycle(initialValue = null)
     val days = history
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
@@ -40,6 +41,16 @@ internal fun HistoryPage(onBack: () -> Unit) {
                     Text(day.date.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.FULL)),
                         fontFamily = FontFamily.Serif, style = MaterialTheme.typography.titleLarge)
                     Note("${day.steps.grouped()} steps")
+                    val goal = day.goal
+                    val comparison = currentGoal?.steps
+                    when {
+                        goal != null -> Note(if (day.goalMet == true) "✓ Goal met: ${goal.grouped()}"
+                            else "Below goal: ${goal.grouped()}")
+                        comparison != null -> Note(if (day.steps >= comparison)
+                            "✓ Meets current goal: ${comparison.grouped()} (daily goal not recorded)"
+                            else "Below current goal: ${comparison.grouped()} (daily goal not recorded)")
+                        else -> Note("Daily goal not recorded")
+                    }
                 }
                 HorizontalDivider()
             }

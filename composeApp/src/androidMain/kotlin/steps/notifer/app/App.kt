@@ -26,11 +26,13 @@ import java.time.LocalDate
 private enum class Page { Today, History, Settings }
 
 @Composable
-fun App(viewModel: StepGoalViewModel = viewModel(), onRequestHealthPermissions: () -> Unit = {}) {
+fun App(viewModel: StepGoalViewModel = viewModel(), onRequestHealthPermissions: () -> Unit = {},
+    onRequestExactAccess: () -> Unit = {}) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val count by viewModel.currentSteps.collectAsStateWithLifecycle()
     val loading by viewModel.stepsLoading.collectAsStateWithLifecycle()
     val status by viewModel.healthConnectStatus.collectAsStateWithLifecycle()
+    val timingAccess by viewModel.timingAccess.collectAsStateWithLifecycle()
     val feedback by viewModel.saveStatus.collectAsStateWithLifecycle()
     val report by viewModel.debugData.collectAsStateWithLifecycle()
     val reportLoading by viewModel.debugLoading.collectAsStateWithLifecycle()
@@ -45,6 +47,7 @@ fun App(viewModel: StepGoalViewModel = viewModel(), onRequestHealthPermissions: 
     LifecycleResumeEffect(viewModel, context) {
         fun refreshDay() { date = LocalDate.now(); viewModel.refreshSteps() }
         refreshDay()
+        viewModel.refreshTimingAccess()
         viewModel.repairSchedule()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) { refreshDay() }
@@ -67,7 +70,8 @@ fun App(viewModel: StepGoalViewModel = viewModel(), onRequestHealthPermissions: 
                 }, history = { page = Page.History }, settings = { viewModel.clearFeedback(); page = Page.Settings }, scroll = homeScroll)
             Page.History -> HistoryPage(back)
             Page.Settings -> SettingsPage(settings, feedback, pickingTime, { pickingTime = it }, back,
-                viewModel::clearFeedback, viewModel::saveGoal, viewModel::saveCorrection)
+                viewModel::clearFeedback, viewModel::saveGoal, viewModel::saveCorrection,
+                timingAccess, requestExactAccess = { if (viewModel.refreshTimingAccess() == ReminderTimingAccess.Denied) onRequestExactAccess() })
         }
         if (reportLoading || report != null) {
             val text = report

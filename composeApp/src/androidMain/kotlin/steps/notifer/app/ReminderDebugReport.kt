@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.health.connect.client.HealthConnectClient
@@ -18,7 +19,7 @@ import androidx.work.WorkManager
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
-import java.time.ZonedDateTime
+import java.time.Duration
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -63,7 +64,12 @@ internal suspend fun Context.reminderDebugReport(): String = withContext(Dispatc
 }
 
 private suspend fun Context.reminderSnapshot(zone: ZoneId) = buildString {
-    appendLine("Local time: ${ZonedDateTime.now(zone).format(localTimeFormat)} ($zone)")
+    val now = System.currentTimeMillis()
+    val elapsed = SystemClock.elapsedRealtime()
+    appendLine("Local time: ${localTime(now, zone)} ($zone); history uses this zone")
+    appendLine("Uptime (including sleep): ${Duration.ofMillis(elapsed)}; estimated boot: ${localTime(now - elapsed, zone)}")
+    appendLine("Boot time is estimated from the current clock. A BOOT broadcast records receipt, not proof of a physical reboot.")
+    appendLine("Exact alarm access: ${reminderTimingAccess().description}")
     appendLine("Saved goal: " + debugValue {
         goalFlow().first()?.let { "${it.steps} steps at ${it.time}" } ?: "none"
     })

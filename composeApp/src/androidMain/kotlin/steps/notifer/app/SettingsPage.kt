@@ -1,6 +1,7 @@
 package steps.notifer.app
 
 import android.app.TimePickerDialog
+import android.os.Build
 import android.text.format.DateFormat
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -31,7 +32,8 @@ internal fun clockTime(hour: Int, minute: Int): String = DateFormat.getTimeForma
 @Composable
 internal fun SettingsPage(saved: JournalSettings?, status: SaveStatus?, pickingTime: Boolean,
     onPick: (Boolean) -> Unit, onBack: () -> Unit, onEdit: () -> Unit,
-    saveGoal: (GoalData) -> Unit, saveCorrection: (Long) -> Unit) {
+    saveGoal: (GoalData) -> Unit, saveCorrection: (Long) -> Unit, timingAccess: ReminderTimingAccess,
+    requestExactAccess: () -> Unit) {
     val focus = LocalFocusManager.current
     val context = LocalContext.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp)) {
@@ -75,6 +77,11 @@ internal fun SettingsPage(saved: JournalSettings?, status: SaveStatus?, pickingT
         Button({ targetValue?.let { focus.clearFocus(); saveGoal(GoalData(hour, minute, it)) } },
             enabled = canEdit && targetValue != null) { Text("Save goal and time") }
         Feedback(status, Setting.Goal)
+        SectionHeading("Reminder timing")
+        Note(timingAccess.description)
+        if (timingAccess == ReminderTimingAccess.Denied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            TextButton(requestExactAccess) { Text("Open alarms & reminders settings") }
+        }
         Spacer(Modifier.height(24.dp))
         HorizontalDivider()
         SectionHeading("Today’s correction")

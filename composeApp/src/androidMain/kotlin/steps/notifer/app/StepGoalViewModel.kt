@@ -33,6 +33,10 @@ class StepGoalViewModel(application: Application) : AndroidViewModel(application
     val debugLoading = _debugLoading.asStateFlow()
     private val _saveStatus = MutableStateFlow<SaveStatus?>(null)
     internal val saveStatus = _saveStatus.asStateFlow()
+    private val _timingAccess = MutableStateFlow(context.reminderTimingAccess())
+    internal val timingAccess = _timingAccess.asStateFlow()
+    internal fun refreshTimingAccess(): ReminderTimingAccess = context.reminderTimingAccess().also { _timingAccess.value = it }
+
     private var refreshJob: Job? = null
     private var reportJob: Job? = null
 

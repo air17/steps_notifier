@@ -48,8 +48,8 @@ android {
         applicationId = "steps.notifer.app"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 6
-        versionName = "1.2.1"
+        versionCode = 8
+        versionName = "1.3.1"
     }
     packaging {
         resources {

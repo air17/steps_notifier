@@ -2,13 +2,16 @@ package steps.notifer.app
 
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
-data class DaySteps(val date: LocalDate, val steps: Long)
+data class DaySteps(val date: LocalDate, val steps: Long, val goal: Int? = null) {
+    val goalMet: Boolean? get() = goal?.let { steps >= it }
+}
 
 internal data class StepDay(val date: LocalDate, val zone: ZoneId) {
     val start get() = date.atStartOfDay(zone).toInstant()
@@ -23,6 +26,26 @@ internal fun canSampleBaseline(time: LocalTime): Boolean =
     time >= LocalTime.of(3, 30) && time < LocalTime.of(3, 45)
 
 private const val HISTORY = "journal.total."
+private const val GOAL_FROM = "journal.goal_from."
+private fun closedGoalKey(date: LocalDate) = intPreferencesKey("journal.closed_goal.${date.toEpochDay()}")
+
+// The last save on a local date applies to that day and carries forward until changed.
+private fun Preferences.goalOn(date: LocalDate): Int? = asMap().asSequence().mapNotNull { (key, value) ->
+    if (!key.name.startsWith(GOAL_FROM) || value !is Int) return@mapNotNull null
+    val from = key.name.removePrefix(GOAL_FROM).toLong()
+    if (from <= date.toEpochDay()) from to value else null
+}.maxByOrNull { it.first }?.second
+
+internal fun MutablePreferences.saveThreshold(date: LocalDate, steps: Int) {
+    // After a local date rollback, later saves from the old timeline no longer apply.
+    // Closed days have their own snapshots, independent of these effective dates.
+    asMap().keys.filter { key ->
+        key.name.startsWith(GOAL_FROM) && key.name.removePrefix(GOAL_FROM).toLong() > date.toEpochDay()
+    }.forEach { remove(it) }
+    this[PrefsKeys.STEP_THRESHOLD] = steps
+    this[intPreferencesKey(GOAL_FROM + date.toEpochDay())] = steps
+}
+
 private val firstKnownDay = longPreferencesKey("journal.first_known_day")
 private fun offsetPrefix(date: LocalDate) = "journal.offset.${date.toEpochDay()}:"
 private val StepDay.offsetKey get() = longPreferencesKey(offsetPrefix(date) + zone.id)
@@ -35,6 +58,10 @@ internal fun MutablePreferences.install(day: StepDay, offset: Long, manual: Bool
     if (this[PrefsKeys.STEPS_CORRECTION] != null) {
         remove(PrefsKeys.STEPS_CORRECTION)
         this[firstKnownDay] = day.date.toEpochDay()
+    }
+    // An undated pre-upgrade setting is known from observation today, not retroactively.
+    if (asMap().keys.none { it.name.startsWith(GOAL_FROM) }) {
+        this[PrefsKeys.STEP_THRESHOLD]?.let { saveThreshold(day.date, it) }
     }
     if (manual || correction(day) == null) this[day.offsetKey] = offset
 }
@@ -60,6 +87,7 @@ internal fun Preferences.previousDayToRead(today: StepDay): StepDay? {
 internal fun MutablePreferences.finishDay(day: StepDay, raw: Long) {
     val key = historyKey(day.date)
     if (this[key] != null) return
+    goalOn(day.date)?.let { this[closedGoalKey(day.date)] = it }
     val offset = correction(day) ?: 0L
     this[key] = if (offset > 0 && raw > Long.MAX_VALUE - offset) Long.MAX_VALUE
         else (raw + offset).coerceAtLeast(0L)
@@ -67,5 +95,6 @@ internal fun MutablePreferences.finishDay(day: StepDay, raw: Long) {
 
 internal fun Preferences.history(): List<DaySteps> = asMap().mapNotNull { (key, value) ->
     if (!key.name.startsWith(HISTORY) || value !is Long) return@mapNotNull null
-    DaySteps(LocalDate.ofEpochDay(key.name.removePrefix(HISTORY).toLong()), value)
+    val date = LocalDate.ofEpochDay(key.name.removePrefix(HISTORY).toLong())
+    DaySteps(date, value, this[closedGoalKey(date)])
 }.sortedByDescending { it.date }

@@ -32,7 +32,7 @@ suspend fun Context.saveGoal(hour: Int, minute: Int, steps: Int) {
     dataStore.edit {
         it[PrefsKeys.TARGET_HOUR] = hour
         it[PrefsKeys.TARGET_MINUTE] = minute
-        it[PrefsKeys.STEP_THRESHOLD] = steps
+        it.saveThreshold(java.time.LocalDate.now(), steps)
     }
 }
 

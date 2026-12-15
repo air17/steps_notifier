@@ -1,6 +1,10 @@
 package steps.notifer.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -21,53 +25,107 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private var requestingHealth = false
-    private var requestingNotifications = false
+    private var step = OpeningStep.Notifications
+    private var foreground = false
+    private val offers by lazy { getSharedPreferences("permission_offers", MODE_PRIVATE) }
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            requestingNotifications = false
+            step = OpeningStep.Exact
             if (!granted) message("Reminders are blocked. Enable notifications in app settings.")
-            requestHealthConnectPermissions()
+            advanceOpening()
         }
     private val healthPermissionLauncher = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract()
     ) { granted ->
-        requestingHealth = false
+        step = OpeningStep.Done
         if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) {
             message("Without background step access, scheduled checks may not read your steps.")
         }
     }
 
+    private val exactLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Settings result codes don't report access. App's resume hook rechecks and repairs.
+        finishExact()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        step = restoredOpeningStep(savedInstanceState?.getString("opening_step"))
         NotificationHelper.createChannel(this)
-        setContent { App(onRequestHealthPermissions = { requestHealthConnectPermissions() }) }
-        requestingNotifications = savedInstanceState?.getBoolean("requesting_notifications") == true
-        if (savedInstanceState == null) {
-            // Never open the HC activity over the notification permission dialog or
-            // relaunch it from onStart immediately after the user denies a permission.
-            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this,
-                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestingNotifications = true
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else requestHealthConnectPermissions()
-        }
+        setContent { App(onRequestHealthPermissions = {
+            if (foreground && step == OpeningStep.Done) requestHealthConnectPermissions()
+        }, onRequestExactAccess = {
+            if (foreground && step == OpeningStep.Done && reminderTimingAccess() == ReminderTimingAccess.Denied)
+                launchExact(manual = true)
+        }) }
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        foreground = true
+        advanceOpening()
+    }
+
+    override fun onPause() {
+        foreground = false
+        super.onPause()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("requesting_notifications", requestingNotifications)
+        outState.putString("opening_step", step.name)
         super.onSaveInstanceState(outState)
     }
 
+    private fun advanceOpening() {
+        if (!foreground) return
+        if (step == OpeningStep.Notifications) {
+            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this,
+                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                step = OpeningStep.WaitNotifications
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+            step = OpeningStep.Exact
+        }
+        if (step == OpeningStep.Exact) {
+            if (shouldOfferExact(reminderTimingAccess(), offers.getBoolean("exact", false))) {
+                offers.edit().putBoolean("exact", true).apply()
+                launchExact(manual = false)
+                return
+            }
+            step = OpeningStep.Health
+        }
+        if (step == OpeningStep.Health) requestHealthConnectPermissions()
+    }
+
+    private fun launchExact(manual: Boolean) {
+        step = if (manual) OpeningStep.WaitManualExact else OpeningStep.WaitExact
+        try {
+            exactLauncher.launch(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.fromParts("package", packageName, null)))
+            return
+        } catch (e: ActivityNotFoundException) {
+            Log.w("ExactAccess", "No exact alarm settings activity", e)
+        } catch (e: SecurityException) {
+            Log.w("ExactAccess", "Exact alarm settings unavailable", e)
+        }
+        message("Could not open Android settings. Reminders can still run without exact alarms.")
+        finishExact()
+    }
+
+    private fun finishExact() {
+        step = if (step == OpeningStep.WaitExact) OpeningStep.Health else OpeningStep.Done
+        advanceOpening()
+    }
+
     @OptIn(androidx.health.connect.client.feature.ExperimentalFeatureAvailabilityApi::class)
-    fun requestHealthConnectPermissions() {
-        if (requestingHealth || requestingNotifications) return
-        requestingHealth = true
+    private fun requestHealthConnectPermissions() {
+        step = OpeningStep.CheckingHealth
         lifecycleScope.launch {
             try {
                 if (HealthConnectClient.getSdkStatus(this@MainActivity) != HealthConnectClient.SDK_AVAILABLE) {
-                    requestingHealth = false
+                    step = OpeningStep.Done
                     return@launch
                 }
                 val client = HealthConnectClient.getOrCreate(this@MainActivity)
@@ -80,12 +138,17 @@ class MainActivity : ComponentActivity() {
                 }
                 val granted = client.permissionController.getGrantedPermissions()
                 if (!supportsBackground) message("Health Connect on this device does not support background step access.")
-                if (!granted.containsAll(required)) healthPermissionLauncher.launch(required)
-                else requestingHealth = false
+                if (!granted.containsAll(required)) {
+                    if (foreground) {
+                        step = OpeningStep.WaitHealth
+                        healthPermissionLauncher.launch(required)
+                    } else step = OpeningStep.Health // Probe again when it is safe to show UI.
+                }
+                else step = OpeningStep.Done
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                requestingHealth = false
+                step = OpeningStep.Done
                 Log.w("HealthConnect", "Could not request step permissions", e)
                 message("Could not request step access. Check Health Connect settings.")
             }
